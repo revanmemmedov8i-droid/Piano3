@@ -1,0 +1,272 @@
+<!DOCTYPE html>
+<html lang="az">
+<head>
+<meta charset="utf-8">
+<title>Piano AR</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<style>
+:root{--bg:#0b0b10;--fg:#fff;--accent:#22e05a;color-scheme:dark}
+@media (prefers-color-scheme: dark){:root:not([data-theme="light"]){--bg:#0b0b10;--fg:#fff}}
+:root[data-theme="dark"]{--bg:#0b0b10;--fg:#fff}
+html,body{margin:0;height:100%;background:var(--bg);color:var(--fg);font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;overflow:hidden;touch-action:none}
+canvas{position:fixed;inset:0;width:100%;height:100%}
+#vid{position:fixed;width:1px;height:1px;opacity:0;pointer-events:none}
+.panel{position:fixed;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;text-align:center}
+#menu{inset:0;background:rgba(0,0,0,.75);padding:env(safe-area-inset-top,0px) 16px env(safe-area-inset-bottom,0px)}
+#menu h1{margin:0;font-size:26px}
+#menu p,#cal p{margin:0;max-width:440px;opacity:.85;font-size:13px;line-height:1.4}
+#cal{display:none;left:0;right:0;bottom:0;background:rgba(0,0,0,.8);padding:10px 14px calc(10px + env(safe-area-inset-bottom,0px));gap:6px}
+#cal label{display:flex;align-items:center;gap:8px;font-size:12px;width:min(420px,100%)}
+#cal input{flex:1}
+.row{display:flex;gap:8px;flex-wrap:wrap;justify-content:center}
+button{font:inherit;font-weight:600;font-size:14px;color:#06140a;background:var(--accent);border:0;border-radius:999px;padding:11px 20px;min-width:170px}
+button.alt{background:#2a2a35;color:var(--fg)}
+.row button{min-width:0;padding:9px 14px;font-size:12px}
+#bMenu{position:fixed;top:calc(8px + env(safe-area-inset-top,0px));left:10px;min-width:0;padding:8px 14px;background:rgba(0,0,0,.5);color:#fff}
+</style>
+</head>
+<body>
+<video id="vid" playsinline muted></video>
+<canvas id="cv"></canvas>
+<button id="bMenu" style="display:none">☰</button>
+<div id="menu" class="panel">
+  <h1>🎹 Piano AR</h1>
+  <p>Telefonu stolun qarşısında sabit saxla (arxa kamera stola baxsın). Klaviatura stolun üstündə görünəcək, əllərin onun üstündə görünəcək. Barmağını klavişin üstünə qoyanda səs çıxır.</p>
+  <button id="bFree">Sərbəst çal</button>
+  <button id="bSong">Mahnı oyunu</button>
+  <button id="bCal" class="alt">Stola uyğunla</button>
+  <button id="bCam" class="alt">Kamera: arxa</button>
+  <button id="bVR" class="alt">VR rejimi: söndürülü</button>
+  <p id="msg"></p>
+</div>
+<div id="cal" class="panel">
+  <p>Klaviaturanı stolun üstünə otuzdur.</p>
+  <label>Sağa-sola <input id="sx" type="range" min=".25" max=".75" step=".005"></label>
+  <label>Yuxarı-aşağı <input id="sy" type="range" min=".3" max=".85" step=".005"></label>
+  <label>Dərinlik <input id="sh" type="range" min=".15" max=".6" step=".005"></label>
+  <label>Uzaq en <input id="swt" type="range" min=".2" max="1" step=".005"></label>
+  <label>Yaxın en <input id="swb" type="range" min=".4" max="1.4" step=".005"></label>
+  <div class="row">
+    <button id="bBg" class="alt">Stolu yadda saxla (əlsiz)</button>
+    <button id="bSkin" class="alt">Əl rəngini seç</button>
+    <button id="bDone">Hazır</button>
+  </div>
+</div>
+<script>
+const MW=160, MH=120, NW=15, FALL=2.2;
+const offs=[0,2,4,5,7,9,11], BL=[0,1,3,4,5,7,8,10,11,12];
+const cv=document.getElementById('cv'), g=cv.getContext('2d');
+const vid=document.getElementById('vid');
+const sm=document.createElement('canvas'); sm.width=MW; sm.height=MH;
+const sg=sm.getContext('2d',{willReadFrequently:true});
+const mc=document.createElement('canvas'); mc.width=MW; mc.height=MH;
+const mg=mc.getContext('2d'); const mimg=mg.createImageData(MW,MH);
+const $=i=>document.getElementById(i);
+let P={cx:.5,cy:.62,h:.42,wt:.6,wb:1.0};
+try{const s=JSON.parse(localStorage.getItem('pianoAR'));if(s)P=Object.assign(P,s)}catch(e){}
+let ac=null,t0=performance.now(),mode='free',running=false,endAt=0,notes=[],score=0,combo=0;
+let vr=false,facing='environment',camOn=false,skin=[102,153],tol=[22,20],bg=null,pickMode=false,wantBg=false,lastData=null;
+let tips=[],ks={},pt={},calOpen=false;
+function fit(){const d=devicePixelRatio||1;cv.width=innerWidth*d;cv.height=innerHeight*d}
+addEventListener('resize',fit);fit();
+const nowS=()=>(performance.now()-t0)/1000;
+
+// geometry
+function proj(u,v,W,H){const yt=P.cy-P.h/2,w=P.wt+(P.wb-P.wt)*v;return[(P.cx+(u-.5)*w)*W,(yt+P.h*v)*H]}
+function inv(x,y,W,H){const yt=P.cy-P.h/2,v=(y/H-yt)/P.h,w=P.wt+(P.wb-P.wt)*v;return[(x/W-P.cx)/w+.5,v]}
+function keyAt(u,v){
+  if(u<0||u>1||v<0||v>1.05)return -1;
+  if(v<.62)for(const i of BL){if(Math.abs(u-(i+1)/NW)<.3/NW)return 100+i}
+  return Math.min(NW-1,Math.floor(u*NW));
+}
+const wm=i=>60+12*Math.floor(i/7)+offs[i%7];
+const midi=id=>id>=100?wm(id-100)+1:wm(id);
+
+// sound
+function play(m){
+  if(!ac)return;
+  const f=440*2**((m-69)/12),t=ac.currentTime,dec=Math.max(.7,2.2-(m-60)/30);
+  const out=ac.createGain();
+  out.gain.setValueAtTime(0,t);out.gain.linearRampToValueAtTime(.32,t+.006);
+  out.gain.exponentialRampToValueAtTime(.0001,t+dec);out.connect(ac.destination);
+  [1,.55,.3,.18,.1,.05].forEach((a,k)=>{
+    const o=ac.createOscillator(),gg=ac.createGain(),h=k+1;
+    o.frequency.value=f*h*(1+.0004*h*h);
+    gg.gain.setValueAtTime(a,t);gg.gain.exponentialRampToValueAtTime(.001,t+Math.max(.25,dec/(1+k*.7)));
+    o.connect(gg);gg.connect(out);o.start(t);o.stop(t+dec+.1);
+  });
+}
+function fire(id,n){
+  play(midi(id));pt[id]=n;
+  if(running){
+    const nt=notes.find(x=>x.lane===id&&!x.hit&&Math.abs(x.t-n)<.35);
+    if(nt){nt.hit=true;combo++;score+=Math.round(100*(1+combo*.1))}else combo=0;
+  }
+}
+function seen(id,n){
+  let k=ks[id];if(!k)k=ks[id]={t:-9,f:-9};
+  if(n-k.t>.12&&n-k.f>.15){k.f=n;fire(id,n)}
+  k.t=n;
+}
+
+// game
+const seq=[0,0,4,4,5,5,4,3,3,2,2,1,1,0,4,4,3,3,2,2,1,4,4,3,3,2,2,1,0,0,4,4,5,5,4,3,3,2,2,1,1,0];
+function begin(m){
+  ac=ac||new(window.AudioContext||window.webkitAudioContext)();
+  mode=m;ks={};pt={};t0=performance.now();
+  if(m==='song'){notes=seq.map((d,k)=>({lane:7+d,t:2.5+k*.65,hit:false,miss:false}));endAt=2.5+seq.length*.65+2;score=0;combo=0;running=true}
+  else{running=false;notes=[]}
+  $('menu').style.display='none';$('bMenu').style.display=vr?'none':'block';
+  if(!camOn)setCam();
+}
+$('bFree').onclick=()=>begin('free');
+$('bSong').onclick=()=>begin('song');
+$('bMenu').onclick=()=>{running=false;$('menu').style.display='flex'};
+$('bCam').onclick=()=>{if(camOn)facing=facing==='user'?'environment':'user';setCam()};
+$('bVR').onclick=async()=>{
+  vr=!vr;$('bVR').textContent='VR rejimi: '+(vr?'aktiv':'söndürülü');
+  if(vr){try{await document.documentElement.requestFullscreen();await screen.orientation.lock('landscape')}catch(e){}}
+};
+$('bCal').onclick=()=>{ac=ac||new(window.AudioContext||window.webkitAudioContext)();mode='free';running=false;calOpen=true;$('menu').style.display='none';$('cal').style.display='flex';$('bMenu').style.display='none';if(!camOn)setCam();syncSliders()};
+$('bDone').onclick=()=>{calOpen=false;pickMode=false;$('cal').style.display='none';$('menu').style.display='flex'};
+$('bBg').onclick=()=>{wantBg=true};
+$('bSkin').onclick=()=>{pickMode=true;$('bSkin').textContent='Əlinə toxun…'};
+const sl={sx:'cx',sy:'cy',sh:'h',swt:'wt',swb:'wb'};
+function syncSliders(){for(const k in sl)$(k).value=P[sl[k]]}
+for(const k in sl)$(k).oninput=e=>{P[sl[k]]=parseFloat(e.target.value);try{localStorage.setItem('pianoAR',JSON.stringify(P))}catch(_){}};
+
+async function setCam(){
+  try{
+    if(vid.srcObject)vid.srcObject.getTracks().forEach(t=>t.stop());
+    const s=await navigator.mediaDevices.getUserMedia({video:{facingMode:facing,width:640,height:480},audio:false});
+    vid.srcObject=s;await vid.play();camOn=true;bg=null;
+    $('bCam').textContent='Kamera: '+(facing==='user'?'ön':'arxa');$('msg').textContent='';
+  }catch(e){camOn=false;$('msg').textContent='Kamera açılmadı. İcazə ver, yoxsa klavişlərə toxun.'}
+}
+
+// input: touch
+addEventListener('pointerdown',e=>{
+  if(e.target.closest('button,input,#menu'))return;
+  const eyeW=vr?innerWidth/2:innerWidth,x=e.clientX%eyeW,y=e.clientY;
+  if(pickMode){pickSkin(x/eyeW,y/innerHeight);return}
+  const[u,v]=inv(x,y,eyeW,innerHeight),id=keyAt(u,v);
+  if(id>=0){const n=nowS();ks[id]={t:n,f:n};fire(id,n)}
+});
+addEventListener('keydown',e=>{const i='asdfghjkl'.indexOf(e.key);if(i>=0&&!e.repeat){const n=nowS();fire(i+7,n)}});
+
+function cover(W,H){const vw=vid.videoWidth||640,vh=vid.videoHeight||480,s=Math.max(W/vw,H/vh),dw=vw*s,dh=vh*s;return[(W-dw)/2,(H-dh)/2,dw,dh]}
+function pickSkin(nx,ny){
+  if(!lastData)return;
+  const W=1,[ox,oy,dw,dh]=cover(innerWidth*(vr?.5:1),innerHeight);
+  const px=Math.round((nx*innerWidth*(vr?.5:1)-ox)/dw*MW),py=Math.round((ny*innerHeight-oy)/dh*MH);
+  let cb=0,cr=0,c=0;
+  for(let y=py-2;y<=py+2;y++)for(let x=px-2;x<=px+2;x++){
+    if(x<0||y<0||x>=MW||y>=MH)continue;
+    const k=(y*MW+x)*4,r=lastData[k],gg=lastData[k+1],b=lastData[k+2];
+    cb+=128-.1687*r-.3313*gg+.5*b;cr+=128+.5*r-.4187*gg-.0813*b;c++;
+  }
+  if(c){skin=[cb/c,cr/c];tol=[16,16]}
+  pickMode=false;$('bSkin').textContent='Əl rəngini seç';
+}
+
+// hand tracking: skin mask + fingertips
+function track(W,H){
+  if(!camOn||vid.readyState<2){tips=[];return}
+  sg.save();if(facing==='user'){sg.translate(MW,0);sg.scale(-1,1)}
+  sg.drawImage(vid,0,0,MW,MH);sg.restore();
+  const d=sg.getImageData(0,0,MW,MH).data;lastData=d;
+  if(wantBg){bg=new Uint8ClampedArray(d);wantBg=false}
+  const m=new Uint8Array(MW*MH);
+  for(let i=0;i<MW*MH;i++){
+    const r=d[i*4],gg=d[i*4+1],b=d[i*4+2];
+    const cb=128-.1687*r-.3313*gg+.5*b,cr=128+.5*r-.4187*gg-.0813*b,y=.299*r+.587*gg+.114*b;
+    let ok=y>35&&Math.abs(cb-skin[0])<tol[0]&&Math.abs(cr-skin[1])<tol[1];
+    if(ok&&bg&&Math.abs(r-bg[i*4])+Math.abs(gg-bg[i*4+1])+Math.abs(b-bg[i*4+2])<55)ok=false;
+    m[i]=ok?1:0;
+  }
+  const f=new Uint8Array(MW*MH);
+  for(let y=1;y<MH-1;y++)for(let x=1;x<MW-1;x++){
+    const i=y*MW+x;if(!m[i])continue;
+    const c=m[i-1]+m[i+1]+m[i-MW]+m[i+MW]+m[i-MW-1]+m[i-MW+1]+m[i+MW-1]+m[i+MW+1];
+    if(c>=5)f[i]=1;
+  }
+  for(let i=0;i<MW*MH;i++){const k=i*4;mimg.data[k]=d[k];mimg.data[k+1]=d[k+1];mimg.data[k+2]=d[k+2];mimg.data[k+3]=f[i]?255:0}
+  mg.putImageData(mimg,0,0);
+  const top=new Int16Array(MW).fill(MH);
+  for(let x=0;x<MW;x++)for(let y=0;y<MH-3;y++)if(f[y*MW+x]&&f[(y+1)*MW+x]&&f[(y+2)*MW+x]){top[x]=y;break}
+  const[ox,oy,dw,dh]=cover(W,H);tips=[];
+  for(let x=3;x<MW-3;x++){
+    const t=top[x];if(t>=MH-4)continue;let ok=true;
+    for(let k=-6;k<=6;k++){const j=x+k;if(j<0||j>=MW)continue;if(top[j]<t||(top[j]===t&&k<0))ok=false}
+    if(ok&&(top[Math.max(0,x-8)]>t+3||top[Math.min(MW-1,x+8)]>t+3)&&tips.length<10)
+      tips.push([(ox+(x+.5)/MW*dw)/W,(oy+(t+1.5)/MH*dh)/H]);
+  }
+  const n=nowS(),act=new Set();
+  for(const[tx,ty]of tips){const[u,v]=inv(tx*W,ty*H,W,H),id=keyAt(u,v);if(id>=0)act.add(id)}
+  act.forEach(id=>seen(id,n));
+}
+
+// drawing
+function poly(p,fill){g.beginPath();p.forEach((q,i)=>i?g.lineTo(q[0],q[1]):g.moveTo(q[0],q[1]));g.closePath();g.fillStyle=fill;g.fill()}
+const laneCol=l=>l<10?'#22e05a':'#ff9a2e';
+function draw(W,H,n){
+  const[ox,oy,dw,dh]=cover(W,H);
+  if(camOn&&vid.readyState>=2){
+    g.save();if(facing==='user'){g.translate(W,0);g.scale(-1,1)}
+    g.drawImage(vid,ox,oy,dw,dh);g.restore();
+  }else{const gr=g.createLinearGradient(0,0,0,H);gr.addColorStop(0,'#1a1a22');gr.addColorStop(1,'#3a2a1c');g.fillStyle=gr;g.fillRect(0,0,W,H)}
+  const pr=(u,v)=>proj(u,v,W,H);
+  // shadow
+  poly([pr(0,0),pr(1,0),pr(1.01,1.1),pr(-.01,1.1)],'rgba(0,0,0,.35)');
+  // white keys
+  for(let i=0;i<NW;i++){
+    const u0=i/NW+.0025,u1=(i+1)/NW-.0025,k=ks[i],dn=k&&n-k.t<.1,sh=dn?.012:0;
+    const A=pr(u0,sh),B=pr(u1,sh),C=pr(u1,1),D=pr(u0,1);
+    const gr=g.createLinearGradient(0,A[1],0,D[1]);
+    if(dn){gr.addColorStop(0,'#9fe6b0');gr.addColorStop(1,'#d8f7df')}else{gr.addColorStop(0,'#e8e4da');gr.addColorStop(1,'#fffdf8')}
+    g.globalAlpha=.9;poly([A,B,C,D],gr);
+    poly([pr(u0,1),pr(u1,1),pr(u1,dn?1.025:1.05),pr(u0,dn?1.025:1.05)],'#c9c4b8');g.globalAlpha=1;
+    if(i%7===0||dn){const c=pr((i+.5)/NW,.9);g.fillStyle='rgba(40,40,40,.6)';g.font=`${H*.022}px system-ui`;g.textAlign='center';g.fillText('CDEFGAB'[i%7]+(4+Math.floor(i/7)),c[0],c[1])}
+  }
+  // black keys
+  for(const i of BL){
+    const cu=(i+1)/NW,hw=.3/NW,k=ks[100+i],dn=k&&n-k.t<.1,v1=dn?.58:.62;
+    const A=pr(cu-hw,0),B=pr(cu+hw,0),C=pr(cu+hw,v1),D=pr(cu-hw,v1);
+    const gr=g.createLinearGradient(0,A[1],0,C[1]);gr.addColorStop(0,dn?'#2e6b3d':'#2c2c32');gr.addColorStop(1,dn?'#1b3a24':'#050506');
+    g.globalAlpha=.96;poly([A,B,C,D],gr);
+    poly([D,C,pr(cu+hw*.85,v1+.05),pr(cu-hw*.85,v1+.05)],'#3b3b42');g.globalAlpha=1;
+  }
+  // falling notes
+  if(mode==='song'&&running){
+    g.strokeStyle='rgba(255,255,255,.5)';g.lineWidth=2;g.beginPath();const a=pr(0,0),b=pr(1,0);g.moveTo(a[0],a[1]);g.lineTo(b[0],b[1]);g.stroke();
+    for(const nt of notes){
+      if(nt.hit)continue;
+      const vb=-(nt.t-n)/FALL*.85,vt=vb-.14;
+      if(vb<-.95||vt>.12)continue;
+      const u0=(nt.lane+.12)/NW,u1=(nt.lane+.88)/NW;
+      g.globalAlpha=vb>0?Math.max(0,1-vb*8):1;
+      poly([pr(u0,vt),pr(u1,vt),pr(u1,vb),pr(u0,vb)],laneCol(nt.lane));
+      const c=pr((nt.lane+.5)/NW,(vt+vb)/2);g.fillStyle='#fff';g.font=`bold ${H*.03}px system-ui`;g.textAlign='center';g.fillText('CDEFGAB'[nt.lane%7],c[0],c[1]+H*.01);
+      g.globalAlpha=1;
+      if(!nt.miss&&nt.t<n-.35){nt.miss=true;combo=0}
+    }
+  }
+  // hands on top of keys
+  if(camOn){g.globalAlpha=.97;g.drawImage(mc,ox,oy,dw,dh);g.globalAlpha=1}
+  g.fillStyle='#00e5ff';for(const[tx,ty]of tips){g.beginPath();g.arc(tx*W,ty*H,H*.007,0,7);g.fill()}
+  if(calOpen){g.strokeStyle='#22e05a';g.lineWidth=3;g.setLineDash([10,8]);const q=[pr(0,0),pr(1,0),pr(1,1),pr(0,1)];g.beginPath();q.forEach((p,i)=>i?g.lineTo(p[0],p[1]):g.moveTo(p[0],p[1]));g.closePath();g.stroke();g.setLineDash([])}
+  if(mode==='song'){g.fillStyle='#fff';g.textAlign='left';g.font=`bold ${H*.05}px system-ui`;g.fillText('Xal: '+score,W*.05,H*.1+(vr?0:H*.06));if(combo>1){g.textAlign='right';g.fillText('x'+combo,W*.95,H*.1+(vr?0:H*.06))}}
+}
+function frame(){
+  requestAnimationFrame(frame);
+  const W=cv.width,H=cv.height,n=nowS(),ew=vr?W/2:W;
+  track(ew,H);
+  g.setTransform(1,0,0,1,0,0);g.clearRect(0,0,W,H);
+  if(vr){for(let e=0;e<2;e++){g.save();g.beginPath();g.rect(e*ew,0,ew,H);g.clip();g.translate(e*ew,0);draw(ew,H,n);g.restore()}}
+  else draw(W,H,n);
+  if(running&&n>endAt){running=false;$('menu').style.display='flex';$('msg').textContent='Bitdi! Xalın: '+score}
+}
+frame();
+</script>
+</body>
+</html>
